@@ -30,7 +30,7 @@
 			will-change: transform; /* without it, Chrome skips the double size */
 		}
 
-		svg :global(g) {
+		svg > :global(g) {
 			transform: scale(2);
 		}
 	}
@@ -40,7 +40,6 @@
 	import { OBJECTS } from './objects';
 
 	const COLOR = '#000';
-	const INSIDE = '#fff'; // hides whatever is behind an object
 	const STROKE = 1; // px, whatever the object's size
 	const MIN_SIZE = 1.3; // px per drawing unit; objects are about 20 units across
 	const MAX_SIZE = 2;
@@ -69,7 +68,8 @@
 		for (let i = 0; i < object.circles.length; i += 3) {
 			reach = Math.max(reach, Math.hypot(object.circles[i], object.circles[i + 1]) + object.circles[i + 2]);
 		}
-		return { ...object, reach, path: new Path2D(object.d) };
+		const partPaths = object.parts.map(([color, d]) => ({ color, path: new Path2D(d) }));
+		return { ...object, reach, path: new Path2D(object.d), partPaths };
 	});
 
 	type Thing = {
@@ -380,7 +380,6 @@
 		ctx.resetTransform();
 		ctx.clearRect(0, 0, canvas.width, canvas.height);
 		ctx.strokeStyle = COLOR;
-		ctx.fillStyle = INSIDE;
 		ctx.lineCap = ctx.lineJoin = 'round';
 		// Screens rarely refresh in time with the steps, so draw between the last two.
 		// Otherwise things move unevenly, which looks like blur.
@@ -391,18 +390,26 @@
 			const sin = Math.sin(turned) * size * scale;
 			ctx.setTransform(cos, sin, -sin, cos, (px + (x - px) * between) * scale, (py + (y - py) * between) * scale);
 			ctx.lineWidth = STROKE / size;
+			ctx.fillStyle = shape.color;
 			ctx.fill(shape.path);
+			for (const { color, path } of shape.partPaths) {
+				ctx.fillStyle = color;
+				ctx.fill(path);
+			}
 			ctx.stroke(shape.path);
 		}
 	}
 
 	// Swaps the canvas for the same things as vector shapes.
 	function rest() {
-		const paths = things.map(
-			({ x, y, angle, size, shape }) =>
-				`<path d="${shape.d}" transform="translate(${x} ${y}) rotate(${(angle * 180) / Math.PI}) scale(${size})" stroke-width="${STROKE / size}"/>`,
-		);
-		pile.innerHTML = `<g fill="${INSIDE}" stroke="${COLOR}" stroke-linecap="round" stroke-linejoin="round">${paths.join('')}</g>`;
+		const drawings = things.map(({ x, y, angle, size, shape }) => {
+			const parts = shape.parts.map(([color, d]) => `<path d="${d}" fill="${color}"/>`);
+			return `<g transform="translate(${x} ${y}) rotate(${(angle * 180) / Math.PI}) scale(${size})">
+				<path d="${shape.d}" fill="${shape.color}"/>${parts.join('')}
+				<path d="${shape.d}" stroke="${COLOR}" stroke-width="${STROKE / size}"/>
+			</g>`;
+		});
+		pile.innerHTML = `<g fill="none" stroke-linecap="round" stroke-linejoin="round">${drawings.join('')}</g>`;
 		canvas.width = 0; // frees its memory; resize() brings it back
 	}
 

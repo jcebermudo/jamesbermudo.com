@@ -1,5 +1,5 @@
 ---
-import JLogo from '../assets/j.svg';
+import JBLogo from '../assets/jb.svg';
 import KapiLogo from '../assets/kapi.svg';
 import FallingObjects from '../components/FallingObjects.astro';
 
@@ -49,7 +49,7 @@ const structuredData = [
 	<body>
 		<main>
 			<section id="intro">
-				<JLogo class="j" width={20.1} height={24} aria-hidden="true" />
+				<JBLogo class="jb" width={25.6} height={24} aria-hidden="true" />
 				<h1>James Bermudo</h1>
 				<p>
 					I like making things. Currently, I'm a CS undergrad @ <a href="https://www.ateneo.edu" target="_blank">ADMU</a> and an engineer @ <a href="https://anycase.ai" target="_blank">Anycase</a>. You can find more of me on <a href="https://x.com/jcebermudo" target="_blank">X</a> and <a href="https://github.com/jcebermudo" target="_blank">GitHub</a>.
@@ -115,9 +115,25 @@ const structuredData = [
 		margin: 35px 35px 0;
 	}
 
-	.j {
+	.jb {
 		display: block;
 		margin-bottom: 16px;
+	}
+
+	/* The logo writes itself when the page loads. The line is one dash that slides into view. */
+	.jb :global(path) {
+		animation: write 1900ms 100ms ease-in-out backwards;
+	}
+
+	@keyframes write {
+		from {
+			stroke-dasharray: 1 2;
+			stroke-dashoffset: 1.02; /* a bit past the start, or its round tip shows as a dot */
+		}
+		to {
+			stroke-dasharray: 1 2;
+			stroke-dashoffset: 0;
+		}
 	}
 
 	h1 {

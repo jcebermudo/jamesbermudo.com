@@ -1,0 +1,449 @@
+---
+// Random objects that pile up on the bottom of the window, keeping clear of the text: they rain
+// down beside it, or push in from below when there is no room beside it (phones).
+// Moving objects are drawn on the canvas, which is cheap. Once they rest, the SVG takes
+// over, which stays sharp at any zoom.
+---
+
+<canvas id="objects" aria-hidden="true"></canvas>
+<svg id="pile" aria-hidden="true"></svg>
+
+<style>
+	canvas,
+	svg {
+		position: fixed;
+		inset: 0;
+		z-index: -1; /* behind the text */
+		width: 100%;
+		height: 100%;
+		pointer-events: none; /* never in the way of links */
+	}
+
+	/* On ordinary screens, draw at double size and shrink: Chrome's own edges for
+	   shapes like these are rough. The canvas does the same in resize(). */
+	@media (max-resolution: 1.5dppx) {
+		svg {
+			width: 200%;
+			height: 200%;
+			transform: scale(0.5);
+			transform-origin: 0 0;
+			will-change: transform; /* without it, Chrome skips the double size */
+		}
+
+		svg :global(g) {
+			transform: scale(2);
+		}
+	}
+</style>
+
+<script>
+	import { OBJECTS } from './objects';
+
+	const COLOR = '#000';
+	const INSIDE = '#fff'; // hides whatever is behind an object
+	const STROKE = 1; // px, whatever the object's size
+	const MIN_SIZE = 1.3; // px per drawing unit; objects are about 20 units across
+	const MAX_SIZE = 2;
+	const FILL = 0.2; // share of the window the settled pile takes up
+	const PACKING = 0.8; // share of the pile that is object, not gap
+	const MAX_THINGS = 700;
+	const RAIN_SECONDS = 5;
+	const RAIN_ROOM = 240; // px needed beside the text for rain; with less, things push in from below
+	const RISE = 60; // px/s, for things pushing in from below
+	const TUMBLE = 4; // radians/s at most, when they start falling
+	const GRAVITY = 2000; // px/s²
+	const FRICTION = 0.3; // higher makes steeper heaps
+	const BOUNCE = 0.25; // speed kept after a hit
+	const BOUNCE_ABOVE = 90; // px/s; slower hits don't bounce, so the pile can rest
+	const STICK = 0.007; // px; things that move less than this in a step stay put
+	const MAX_SPEED = 1400;
+	const STEP = 1 / 480; // seconds; small steps keep the pile firm
+
+	// TEMPORARY: plays for everyone. Before launch, use
+	// `matchMedia('(prefers-reduced-motion: reduce)').matches` so people who asked
+	// for less motion get the finished pile, already still.
+	const still = false;
+
+	const shapes = OBJECTS.map((object) => {
+		let reach = 0; // how far the shape gets from its center
+		for (let i = 0; i < object.circles.length; i += 3) {
+			reach = Math.max(reach, Math.hypot(object.circles[i], object.circles[i + 1]) + object.circles[i + 2]);
+		}
+		return { ...object, reach, path: new Path2D(object.d) };
+	});
+
+	type Thing = {
+		shape: (typeof shapes)[number];
+		size: number;
+		reach: number;
+		x: number;
+		y: number;
+		angle: number;
+		// Where it was before the current step.
+		px: number;
+		py: number;
+		pangle: number;
+		vx: number;
+		vy: number;
+		spin: number;
+		// How easily it moves and turns. 0 is immovable.
+		invMass: number;
+		invInertia: number;
+		// Its circles turned to `solidAngle`, relative to x and y.
+		solid: Float64Array;
+		solidAngle: number;
+		rising: boolean;
+	};
+	type Hit = { a: Thing; b: Thing | null; nx: number; ny: number; turnA: number; turnB: number; give: number; speed: number };
+
+	const canvas = document.querySelector<HTMLCanvasElement>('#objects')!;
+	const ctx = canvas.getContext('2d')!;
+	const pile = document.querySelector<SVGElement>('#pile')!;
+	const text = document.querySelector('main')!;
+	const averageArea =
+		(shapes.reduce((sum, shape) => sum + shape.area, 0) / shapes.length) *
+		((MIN_SIZE ** 2 + MIN_SIZE * MAX_SIZE + MAX_SIZE ** 2) / 3);
+	const things: Thing[] = [];
+	const hits: Hit[] = [];
+	// Which things are in which grid cell, as chains: `first` holds a thing's index per cell,
+	// `next` the one after it, -1 ends it. Reused every step, so there's nothing to clean up.
+	const cell = Math.ceil(2 * MAX_SIZE * Math.max(...shapes.map((shape) => shape.reach)));
+	let first = new Int32Array(0);
+	const next = new Int32Array(MAX_THINGS);
+	let scale = 1; // canvas pixels per px
+	let width = 0;
+	let height = 0;
+	let total = MAX_THINGS; // resizing only ever lowers this; more things come with a reload
+	let due = 0; // things that should have arrived by now
+	let settling = 0; // seconds since the last arrival, or the last resize
+
+	function resize() {
+		const [oldWidth, oldHeight] = [width, height];
+		scale = Math.max(devicePixelRatio, 2);
+		width = canvas.clientWidth;
+		height = canvas.clientHeight;
+		canvas.width = width * scale;
+		canvas.height = height * scale;
+		pile.innerHTML = ''; // the things are about to move
+		// Only when the width changes: phones change the height whenever their address bar hides.
+		if (width !== oldWidth) {
+			// With no room beside the text, the pile has to fit under it.
+			const { right, bottom } = text.getBoundingClientRect();
+			const room = width - right < RAIN_ROOM ? Math.max(height - bottom - 8, 0) : height;
+			const pileHeight = room < cell ? 0 : Math.min(height * FILL, room); // a cell fits the biggest thing
+			total = Math.min(total, Math.round((width * pileHeight * PACKING) / averageArea));
+			things.splice(total); // or a pile from a wide window would bury the text in a narrow one
+		}
+		// Keep the pile standing on the new floor, squeezed or spread to fit.
+		for (const thing of things) {
+			thing.px = thing.x *= width / oldWidth;
+			thing.py = thing.y += height - oldHeight;
+			thing.pangle = thing.angle;
+		}
+		// Whatever that puts on the text has to go.
+		const { right, bottom } = text.getBoundingClientRect();
+		for (let i = things.length - 1; i >= 0; i--) {
+			const { x, y, reach } = things[i];
+			if (x >= right + 8 + reach || y >= bottom + 8 + reach) continue;
+			things.splice(i, 1);
+			total--;
+		}
+		// A sudden squeeze (turning a phone) overlaps them all. Let them edge apart
+		// without building up speed, or the pile explodes.
+		if (width < oldWidth * 0.9) {
+			for (let i = 0; i < 150; i++) {
+				step();
+				for (const thing of things) thing.vx = thing.vy = thing.spin = 0;
+			}
+		}
+		settling = 0;
+	}
+
+	// Adds one thing, unless its spot is taken.
+	function add() {
+		const shape = shapes[Math.floor(Math.random() * shapes.length)];
+		const size = MIN_SIZE + Math.random() * (MAX_SIZE - MIN_SIZE);
+		const reach = shape.reach * size;
+		const { right, bottom } = text.getBoundingClientRect();
+		const rising = width - right < RAIN_ROOM;
+		const left = rising ? 0 : Math.max(right + 20, width * 0.6);
+		const x = left + reach + Math.random() * (width - left - 2 * reach);
+		const y = rising ? height + reach : -reach - Math.random() * 80;
+		if (things.some((thing) => Math.hypot(thing.x - x, thing.y - y) < thing.reach + reach)) return false;
+		const angle = Math.random() * Math.PI * 2;
+		// Toss it toward a random spot on the floor, or friction would leave one big heap on
+		// the right. Never so hard that it would cross the text on its way down.
+		const fallTime = (toY: number) => Math.sqrt((2 * (toY - y)) / GRAVITY);
+		const landing = reach + Math.random() * (width - 2 * reach);
+		const vx = Math.max((landing - x) / fallTime(height), (right + 8 + reach - x) / fallTime(bottom + 8 + reach));
+		things.push({
+			shape, size, reach, x, y, angle, rising,
+			px: x, py: y, pangle: angle,
+			vx, vy: 0, spin: (Math.random() * 2 - 1) * TUMBLE,
+			invMass: 0, invInertia: 0, // set when it is free to move
+			solid: new Float64Array(shape.circles.length), solidAngle: angle,
+		});
+		return true;
+	}
+
+	// Move everything, push overlaps apart, then read the new speed off how far each
+	// thing really got. Things pushed back lose speed by themselves, so piles come to rest.
+	function step() {
+		if (things.length < total) {
+			due += (total / RAIN_SECONDS) * STEP;
+			if (due >= 1 && add()) due--;
+		} else {
+			settling += STEP;
+		}
+		const drag = 1 - (0.1 + settling ** 3) * STEP; // grows, so the pile eases to a stop
+		const stick = STICK * (1 + 2 * Math.max(settling - 1.5, 0));
+		const edge = STROKE / 2; // keeps the outer half of the line inside the window
+
+		for (const thing of things) {
+			thing.px = thing.x;
+			thing.py = thing.y;
+			thing.pangle = thing.angle;
+			if (thing.rising) {
+				thing.vx = thing.spin = 0;
+				thing.vy = -RISE;
+				thing.rising = thing.y > height - thing.reach - edge;
+			} else {
+				thing.vy += GRAVITY * STEP;
+				thing.invMass = 1 / (thing.shape.area * thing.size ** 2);
+				thing.invInertia = 1 / (thing.shape.inertia * thing.size ** 4);
+			}
+			thing.x += thing.vx * STEP;
+			thing.y += thing.vy * STEP;
+			thing.angle += thing.spin * STEP;
+			turnSolid(thing);
+		}
+
+		hits.length = 0;
+
+		// Things only meet things in their own or a neighboring cell.
+		const columns = Math.ceil(width / cell) + 2;
+		const rows = Math.ceil(height / cell) + 10;
+		if (first.length !== rows * columns) first = new Int32Array(rows * columns);
+		first.fill(-1);
+		for (let i = 0; i < things.length; i++) {
+			const thing = things[i];
+			// Things outside the grid count as in its nearest cell. Rain starts above the window.
+			const column = Math.min(Math.max(Math.floor(thing.x / cell) + 1, 1), columns - 2);
+			const row = Math.min(Math.max(Math.floor(thing.y / cell) + 8, 1), rows - 2);
+			for (let dy = -1; dy <= 1; dy++) {
+				for (let dx = -1; dx <= 1; dx++) {
+					for (let j = first[(row + dy) * columns + column + dx]; j >= 0; j = next[j]) collide(thing, things[j]);
+				}
+			}
+			const key = row * columns + column;
+			next[i] = first[key];
+			first[key] = i;
+		}
+
+		const { right, bottom } = text.getBoundingClientRect();
+		for (const thing of things) {
+			if (!thing.rising) hitWindow(thing, edge);
+			// The text is solid: things can't enter it from the side or from below. This comes
+			// last, or a push from the window's edge could slip them past it.
+			const besideText = right + 8 + thing.reach;
+			const belowText = bottom + 8 + thing.reach;
+			if (thing.x < besideText && thing.y < belowText) {
+				if (thing.px >= besideText) thing.x = besideText;
+				else if (thing.py >= belowText) thing.y = belowText;
+			}
+			// Without this, things resting on each other creep and turn forever, like slow gears.
+			// It can't hold anything in the air: a step of falling moves things 0.0087px or more.
+			// Soon after the rain nothing is in the air, so it can grow to end the last turning.
+			if (Math.hypot(thing.x - thing.px, thing.y - thing.py) + Math.abs(thing.angle - thing.pangle) * thing.reach < stick) {
+				thing.x = thing.px;
+				thing.y = thing.py;
+				thing.angle = thing.pangle;
+			}
+			thing.vx = ((thing.x - thing.px) / STEP) * drag;
+			thing.vy = ((thing.y - thing.py) / STEP) * drag;
+			thing.spin = ((thing.angle - thing.pangle) / STEP) * drag;
+			const speed = Math.hypot(thing.vx, thing.vy);
+			if (speed > MAX_SPEED) {
+				thing.vx *= MAX_SPEED / speed;
+				thing.vy *= MAX_SPEED / speed;
+			}
+		}
+
+		for (const { a, b, nx, ny, turnA, turnB, give, speed } of hits) {
+			const apart = a.vx * nx + a.vy * ny + a.spin * turnA - (b ? b.vx * nx + b.vy * ny + b.spin * turnB : 0);
+			const kick = (speed * BOUNCE - apart) / give;
+			if (kick <= 0) continue;
+			a.vx += nx * kick * a.invMass;
+			a.vy += ny * kick * a.invMass;
+			a.spin += turnA * kick * a.invInertia;
+			if (b) {
+				b.vx -= nx * kick * b.invMass;
+				b.vy -= ny * kick * b.invMass;
+				b.spin -= turnB * kick * b.invInertia;
+			}
+		}
+	}
+
+	function turnSolid(thing: Thing) {
+		const { circles } = thing.shape;
+		const cos = Math.cos(thing.angle) * thing.size;
+		const sin = Math.sin(thing.angle) * thing.size;
+		for (let i = 0; i < circles.length; i += 3) {
+			thing.solid[i] = circles[i] * cos - circles[i + 1] * sin;
+			thing.solid[i + 1] = circles[i] * sin + circles[i + 1] * cos;
+			thing.solid[i + 2] = circles[i + 2] * thing.size;
+		}
+		thing.solidAngle = thing.angle;
+	}
+
+	function collide(a: Thing, b: Thing) {
+		if ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 >= (a.reach + b.reach) ** 2) return;
+		for (let i = 0; i < a.solid.length; i += 3) {
+			const ar = a.solid[i + 2];
+			const toBx = a.x + a.solid[i] - b.x;
+			const toBy = a.y + a.solid[i + 1] - b.y;
+			if (toBx * toBx + toBy * toBy >= (ar + b.reach) ** 2) continue;
+			for (let j = 0; j < b.solid.length; j += 3) {
+				const reach = ar + b.solid[j + 2];
+				// Pushes in this step may have moved and turned both a little since turnSolid().
+				const turnedA = a.angle - a.solidAngle;
+				const turnedB = b.angle - b.solidAngle;
+				const ax = a.solid[i] - turnedA * a.solid[i + 1];
+				const ay = a.solid[i + 1] + turnedA * a.solid[i];
+				const bx = b.solid[j] - turnedB * b.solid[j + 1];
+				const by = b.solid[j + 1] + turnedB * b.solid[j];
+				const dx = a.x + ax - b.x - bx;
+				const dy = a.y + ay - b.y - by;
+				const squared = dx * dx + dy * dy;
+				if (squared >= reach * reach || squared === 0) continue;
+				const distance = Math.sqrt(squared);
+				const nx = dx / distance;
+				const ny = dy / distance;
+				push(a, ax - nx * ar, ay - ny * ar, b, bx + nx * b.solid[j + 2], by + ny * b.solid[j + 2], nx, ny, reach - distance);
+			}
+		}
+	}
+
+	function hitWindow(thing: Thing, edge: number) {
+		const { reach, solid } = thing;
+		if (thing.x > reach + edge && thing.x < width - reach - edge && thing.y < height - reach - edge) return;
+		for (let i = 0; i < solid.length; i += 3) {
+			const turned = thing.angle - thing.solidAngle;
+			const x = solid[i] - turned * solid[i + 1];
+			const y = solid[i + 1] + turned * solid[i];
+			const r = solid[i + 2];
+			const below = thing.y + y + r - (height - edge);
+			if (below > 0) push(thing, x, y + r, null, 0, 0, 0, -1, below);
+			const pastLeft = edge - (thing.x + x - r);
+			if (pastLeft > 0) push(thing, x - r, y, null, 0, 0, 1, 0, pastLeft);
+			const pastRight = thing.x + x + r - (width - edge);
+			if (pastRight > 0) push(thing, x + r, y, null, 0, 0, -1, 0, pastRight);
+		}
+	}
+
+	// Pushes a out of b (or out of the window's edge) along nx, ny. The points are where they
+	// touch, from each center: a push off-center also turns a thing, which is how they tip over.
+	function push(a: Thing, ax: number, ay: number, b: Thing | null, bx: number, by: number, nx: number, ny: number, overlap: number) {
+		const turnA = ax * ny - ay * nx;
+		const turnB = bx * ny - by * nx;
+		const give = a.invMass + turnA * turnA * a.invInertia + (b ? b.invMass + turnB * turnB * b.invInertia : 0);
+		if (give === 0) return;
+
+		let speed = -((a.vx - a.spin * ay) * nx + (a.vy + a.spin * ax) * ny);
+		if (b) speed += (b.vx - b.spin * by) * nx + (b.vy + b.spin * bx) * ny;
+		if (speed > BOUNCE_ABOVE) hits.push({ a, b, nx, ny, turnA, turnB, give, speed });
+
+		const amount = overlap / give;
+		move(a, ax, ay, nx * amount, ny * amount);
+		if (b) move(b, bx, by, -nx * amount, -ny * amount);
+
+		// Friction: undo the sliding along the surface, as far as the push has grip for.
+		const tx = -ny;
+		const ty = nx;
+		let slide = (a.x - a.px - (a.angle - a.pangle) * ay) * tx + (a.y - a.py + (a.angle - a.pangle) * ax) * ty;
+		if (b) slide -= (b.x - b.px - (b.angle - b.pangle) * by) * tx + (b.y - b.py + (b.angle - b.pangle) * bx) * ty;
+		const twistA = ax * ty - ay * tx;
+		const twistB = bx * ty - by * tx;
+		const slideGive = a.invMass + twistA * twistA * a.invInertia + (b ? b.invMass + twistB * twistB * b.invInertia : 0);
+		const grip = Math.max(-FRICTION * amount, Math.min(FRICTION * amount, -slide / slideGive));
+		move(a, ax, ay, tx * grip, ty * grip);
+		if (b) move(b, bx, by, -tx * grip, -ty * grip);
+	}
+
+	function move(thing: Thing, x: number, y: number, pushX: number, pushY: number) {
+		thing.x += pushX * thing.invMass;
+		thing.y += pushY * thing.invMass;
+		thing.angle += (x * pushY - y * pushX) * thing.invInertia;
+	}
+
+	function draw() {
+		ctx.resetTransform();
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		ctx.strokeStyle = COLOR;
+		ctx.fillStyle = INSIDE;
+		ctx.lineCap = ctx.lineJoin = 'round';
+		// Screens rarely refresh in time with the steps, so draw between the last two.
+		// Otherwise things move unevenly, which looks like blur.
+		const between = owed / STEP;
+		for (const { x, y, angle, px, py, pangle, size, shape } of things) {
+			const turned = pangle + (angle - pangle) * between;
+			const cos = Math.cos(turned) * size * scale;
+			const sin = Math.sin(turned) * size * scale;
+			ctx.setTransform(cos, sin, -sin, cos, (px + (x - px) * between) * scale, (py + (y - py) * between) * scale);
+			ctx.lineWidth = STROKE / size;
+			ctx.fill(shape.path);
+			ctx.stroke(shape.path);
+		}
+	}
+
+	// Swaps the canvas for the same things as vector shapes.
+	function rest() {
+		const paths = things.map(
+			({ x, y, angle, size, shape }) =>
+				`<path d="${shape.d}" transform="translate(${x} ${y}) rotate(${(angle * 180) / Math.PI}) scale(${size})" stroke-width="${STROKE / size}"/>`,
+		);
+		pile.innerHTML = `<g fill="${INSIDE}" stroke="${COLOR}" stroke-linecap="round" stroke-linejoin="round">${paths.join('')}</g>`;
+		canvas.width = 0; // frees its memory; resize() brings it back
+	}
+
+	// By then the growing drag has stopped everything. Going by speed doesn't work: a
+	// wedged thing sits still but always has some, from gravity pressing on it.
+	const settled = () => settling > 4;
+
+	let running = false;
+	let last = 0;
+	let owed = 0; // time not simulated yet
+
+	function frame(now: number) {
+		owed += Math.min((now - last) / 1000, 1 / 30); // a device that can't keep up gets a slower fall, not a laggy page
+		last = now;
+		for (; owed >= STEP; owed -= STEP) step();
+		running = !settled(); // a finished pile costs no battery
+		if (running) {
+			draw();
+			requestAnimationFrame(frame);
+		} else {
+			rest();
+		}
+	}
+
+	function play() {
+		if (still) {
+			do step();
+			while (!settled());
+			rest();
+		} else if (!running) {
+			running = true;
+			last = performance.now();
+			requestAnimationFrame(frame);
+		}
+	}
+
+	resize();
+	play();
+	addEventListener('resize', () => {
+		resize();
+		draw(); // resizing clears the canvas
+		play();
+	});
+</script>

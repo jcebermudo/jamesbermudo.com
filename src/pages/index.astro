@@ -5,6 +5,26 @@ import FallingObjects from '../components/FallingObjects.astro';
 
 const title = 'James Bermudo';
 const description = 'I like making things.';
+const url = 'https://jamesbermudo.com/';
+
+// Tells search engines what to call the site and who it's about. Keep it in step with the intro.
+const structuredData = [
+	{ '@context': 'https://schema.org', '@type': 'WebSite', name: title, url },
+	{
+		'@context': 'https://schema.org',
+		'@type': 'ProfilePage',
+		mainEntity: {
+			'@type': 'Person',
+			name: title,
+			description,
+			url,
+			jobTitle: 'Engineer',
+			worksFor: { '@type': 'Organization', name: 'Anycase', url: 'https://anycase.ai' },
+			affiliation: { '@type': 'CollegeOrUniversity', name: 'Ateneo de Manila University', alternateName: 'ADMU', url: 'https://www.ateneo.edu' },
+			sameAs: ['https://x.com/jcebermudo', 'https://github.com/jcebermudo'],
+		},
+	},
+];
 ---
 
 <html lang="en">
@@ -16,12 +36,15 @@ const description = 'I like making things.';
 		<meta name="generator" content={Astro.generator} />
 		<title>{title}</title>
 		<meta name="description" content={description} />
+		<!-- The www. address shows this page too. This is the one to list. -->
+		<link rel="canonical" href={url} />
 		<!-- Link previews. X uses the og: ones too. -->
 		<meta property="og:title" content={title} />
 		<meta property="og:description" content={description} />
 		<meta property="og:type" content="website" />
-		<meta property="og:url" content="https://jamesbermudo.com/" />
+		<meta property="og:url" content={url} />
 		<meta name="twitter:card" content="summary" />
+		<script type="application/ld+json" is:inline set:html={JSON.stringify(structuredData)} />
 	</head>
 	<body>
 		<main>
